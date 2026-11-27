@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import {Animated, ScrollView, View} from 'react-native';
+import {Animated, I18nManager, Platform, ScrollView, View} from 'react-native';
 import {MenuButton} from './MenuButton.js';
 import {styles} from './styles.js';
 
@@ -55,32 +55,42 @@ function ScrollingButtonMenuInner(props, ref) {
         : '#1e1e1e';
 
   const scrollRef = useRef(null);
-  const layoutsRef = useRef({});
+  const layoutsRef = useRef(new Map());
   const viewportWidthRef = useRef(0);
-  const pendingCenterIdRef = useRef(selected ?? null);
-  const indicatorLeft = useRef(new Animated.Value(0)).current;
+  const contentWidthRef = useRef(0);
+  const pendingScrollRef = useRef(null);
+  const indicatorStart = useRef(new Animated.Value(0)).current;
   const indicatorWidth = useRef(new Animated.Value(0)).current;
   const [indicatorReady, setIndicatorReady] = useState(false);
 
   const selectedKey = selected != null ? toKey(selected) : null;
 
-  const centerOnId = useCallback((id, animated = true) => {
-    const layout = layoutsRef.current[toKey(id)];
-    const viewportWidth = viewportWidthRef.current;
+  const isRTL = I18nManager.isRTL;
 
-    if (!layout || viewportWidth <= 0) {
-      pendingCenterIdRef.current = id;
-      return;
+  const centerOnId = useCallback((id, animated) => {
+    const layout = layoutsRef.current.get(toKey(id));
+    const viewportWidth = viewportWidthRef.current;
+    const contentWidth = contentWidthRef.current;
+
+    if (!layout || viewportWidth <= 0 || contentWidth <= 0) {
+      return false;
     }
 
-    pendingCenterIdRef.current = null;
-    const targetX = layout.x - (viewportWidth / 2 - layout.width / 2);
+    const maxOffset = Math.max(0, contentWidth - viewportWidth);
+    const centered = layout.x + (layout.width - viewportWidth) / 2;
+    const offset = Math.min(maxOffset, Math.max(0, centered));
+    // iOS accepts an offset from the leading edge in RTL. Android uses x.
     scrollRef.current?.scrollTo({
-      x: Math.max(0, targetX),
+      x: isRTL && Platform.OS === 'ios' ? maxOffset - offset : offset,
       y: 0,
       animated,
     });
-  }, []);
+    return true;
+  }, [isRTL]);
+
+  const scrollToItem = useCallback((id, animated) => {
+    pendingScrollRef.current = centerOnId(id, animated) ? null : {id, animated};
+  }, [centerOnId]);
 
   const animateIndicator = useCallback(
     (id, animated = true) => {
@@ -88,22 +98,24 @@ function ScrollingButtonMenuInner(props, ref) {
         return;
       }
 
-      const layout = layoutsRef.current[toKey(id)];
-      if (!layout) {
+      const layout = layoutsRef.current.get(toKey(id));
+      const contentWidth = contentWidthRef.current;
+      if (!layout || contentWidth <= 0) {
         return;
       }
 
+      const start = isRTL ? contentWidth - layout.x - layout.width : layout.x;
       setIndicatorReady(true);
 
       if (!animated) {
-        indicatorLeft.setValue(layout.x);
+        indicatorStart.setValue(start);
         indicatorWidth.setValue(layout.width);
         return;
       }
 
       Animated.parallel([
-        Animated.spring(indicatorLeft, {
-          toValue: layout.x,
+        Animated.spring(indicatorStart, {
+          toValue: start,
           useNativeDriver: false,
           bounciness: 0,
           speed: 20,
@@ -116,7 +128,7 @@ function ScrollingButtonMenuInner(props, ref) {
         }),
       ]).start();
     },
-    [indicator, indicatorLeft, indicatorWidth],
+    [indicator, indicatorStart, indicatorWidth, isRTL],
   );
 
   const syncSelectionUI = useCallback(
@@ -139,44 +151,60 @@ function ScrollingButtonMenuInner(props, ref) {
   useImperativeHandle(
     ref,
     () => ({
-      scrollToId: (id, animated = true) => centerOnId(id, animated),
+      scrollToId: (id, animated = true) => scrollToItem(id, animated),
       scrollToIndex: (index, animated = true) => {
         const item = items[index];
         if (item) {
-          centerOnId(item.id, animated);
+          scrollToItem(item.id, animated);
         }
       },
     }),
-    [centerOnId, items],
+    [items, scrollToItem],
   );
 
-  const handleViewportLayout = useCallback(
-    (event) => {
-      viewportWidthRef.current = event.nativeEvent.layout.width;
-      const pendingId = pendingCenterIdRef.current ?? selected;
-      if (pendingId != null) {
-        syncSelectionUI(pendingId, false);
+  const syncLayout = useCallback(() => {
+    const pending = pendingScrollRef.current;
+    if (pending != null && centerOnId(pending.id, pending.animated)) {
+      pendingScrollRef.current = null;
+      if (selected != null) {
+        animateIndicator(selected, false);
       }
-    },
-    [selected, syncSelectionUI],
-  );
+      return;
+    }
+    if (selected != null) {
+      syncSelectionUI(selected, false);
+    }
+  }, [animateIndicator, centerOnId, selected, syncSelectionUI]);
 
-  const handleItemLayout = useCallback(
-    (id, event) => {
-      const {x, y, width, height} = event.nativeEvent.layout;
-      layoutsRef.current[toKey(id)] = {x, y, width, height};
+  const handleViewportLayout = useCallback(event => {
+    const {width} = event.nativeEvent.layout;
+    if (viewportWidthRef.current !== width) {
+      viewportWidthRef.current = width;
+      syncLayout();
+    }
+  }, [syncLayout]);
 
-      const shouldSync =
-        (pendingCenterIdRef.current != null &&
-          toKey(pendingCenterIdRef.current) === toKey(id)) ||
-        (selected != null && toKey(selected) === toKey(id));
+  const handleContentSizeChange = useCallback(width => {
+    if (contentWidthRef.current !== width) {
+      contentWidthRef.current = width;
+      syncLayout();
+    }
+  }, [syncLayout]);
 
-      if (shouldSync) {
-        syncSelectionUI(id, pendingCenterIdRef.current == null);
-      }
-    },
-    [selected, syncSelectionUI],
-  );
+  const handleItemLayout = useCallback((id, event) => {
+    const {x, width} = event.nativeEvent.layout;
+    const key = toKey(id);
+    const previous = layoutsRef.current.get(key);
+    if (previous?.x === x && previous.width === width) {
+      return;
+    }
+    layoutsRef.current.set(key, {x, width});
+
+    const pending = pendingScrollRef.current;
+    if (key === selectedKey || (pending && toKey(pending.id) === key)) {
+      syncLayout();
+    }
+  }, [selectedKey, syncLayout]);
 
   const handlePress = useCallback(
     (item) => {
@@ -205,7 +233,7 @@ function ScrollingButtonMenuInner(props, ref) {
           styles.indicator,
           indicatorStyle,
           {
-            left: indicatorLeft,
+            start: indicatorStart,
             width: indicatorWidth,
           },
         ]}
@@ -213,7 +241,7 @@ function ScrollingButtonMenuInner(props, ref) {
     );
   }, [
     indicator,
-    indicatorLeft,
+    indicatorStart,
     indicatorReady,
     indicatorStyle,
     indicatorWidth,
@@ -236,6 +264,7 @@ function ScrollingButtonMenuInner(props, ref) {
         style={[styles.scroll, scrollStyle]}
         contentContainerStyle={[styles.content, contentContainerStyle]}
         onLayout={handleViewportLayout}
+        onContentSizeChange={handleContentSizeChange}
       >
         {items.map((item, index) => (
           <MenuButton

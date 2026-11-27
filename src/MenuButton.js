@@ -76,7 +76,7 @@ function MenuButtonComponent({
           : null,
         isFirst ? firstButtonStyle : null,
         isLast ? lastButtonStyle : null,
-        !isLast ? {marginRight: gap} : null,
+        !isLast ? {marginEnd: gap} : null,
         disabled ? styles.itemDisabled : null,
         pressed && !disabled ? {opacity: selectedOpacity} : null,
       ]}

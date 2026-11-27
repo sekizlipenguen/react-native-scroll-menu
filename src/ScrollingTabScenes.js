@@ -3,14 +3,16 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import {
   Animated,
+  I18nManager,
+  Platform,
   StyleSheet,
-  useWindowDimensions,
   View,
 } from 'react-native';
 import ScrollingButtonMenu from './ScrollingButtonMenu.js';
@@ -55,9 +57,14 @@ function ScrollingTabScenesInner(props, ref) {
   const fixedHeight = typeof height === 'number' && height > 0 ? height : null;
   const autoHeight = fixedHeight == null;
 
-  const {width: windowWidth} = useWindowDimensions();
-  const [containerWidth, setContainerWidth] = useState(windowWidth);
-  const pageWidth = containerWidth > 0 ? containerWidth : windowWidth;
+  const showPager = animation === 'slide' || swipeEnabled;
+  const [pageWidth, setPageWidth] = useState(0);
+  const [contentWidth, setContentWidth] = useState(0);
+  // Android commands and events use physical x. iOS normalizes RTL in native code.
+  const mirrorOffset = I18nManager.isRTL && Platform.OS === 'android';
+  const maxOffset = Math.max(0, contentWidth - pageWidth);
+  const pagerReady = showPager && pageWidth > 0 && items.length > 0 &&
+    Math.abs(contentWidth - pageWidth * items.length) <= 1;
 
   const isControlled = selectedProp !== undefined;
   const [internalSelected, setInternalSelected] = useState(
@@ -73,7 +80,10 @@ function ScrollingTabScenesInner(props, ref) {
   const scale = useRef(new Animated.Value(1)).current;
   const heightAnim = useRef(new Animated.Value(0)).current;
   const lastEmittedKey = useRef(selectedKey);
-  const skipExternalSync = useRef(false);
+  const localSelectionKey = useRef(null);
+  const lastPagerPosition = useRef(null);
+  const viewportWidth = useRef(0);
+  const dragWidth = useRef(null);
   const heightsRef = useRef({});
   const [heightsVersion, setHeightsVersion] = useState(0);
 
@@ -119,19 +129,19 @@ function ScrollingTabScenesInner(props, ref) {
     ]).start();
   }, [animation, fade, scale]);
 
-  const scrollPagerTo = useCallback(
-    (index, animated) => {
-      pagerRef.current?.scrollTo({
-        x: index * pageWidth,
-        y: 0,
-        animated,
-      });
-      if (!animated) {
-        scrollX.setValue(index * pageWidth);
-      }
-    },
-    [pageWidth, scrollX],
-  );
+  const scrollPagerTo = useCallback((index, animated) => {
+    if (!pagerReady || viewportWidth.current !== pageWidth || !pagerRef.current) {
+      return;
+    }
+
+    const offset = index * pageWidth;
+    const x = mirrorOffset ? Math.max(0, maxOffset - offset) : Math.min(maxOffset, offset);
+    lastPagerPosition.current = {index, pageWidth, contentWidth};
+    pagerRef.current.scrollTo({x, y: 0, animated});
+    if (!animated) {
+      scrollX.setValue(x);
+    }
+  }, [contentWidth, maxOffset, mirrorOffset, pageWidth, pagerReady, scrollX]);
 
   const goToIndex = useCallback(
     (index, animated = true) => {
@@ -141,22 +151,14 @@ function ScrollingTabScenesInner(props, ref) {
       }
 
       if (emitChange(item, index)) {
-        skipExternalSync.current = true;
+        localSelectionKey.current = toKey(item.id);
       }
       playFadeScale();
 
-      if (animation === 'slide' || swipeEnabled) {
-        scrollPagerTo(index, animated);
-      }
+      dragWidth.current = null;
+      scrollPagerTo(index, animated);
     },
-    [
-      animation,
-      emitChange,
-      items,
-      playFadeScale,
-      scrollPagerTo,
-      swipeEnabled,
-    ],
+    [emitChange, items, playFadeScale, scrollPagerTo],
   );
 
   const handleSceneLayout = useCallback(
@@ -198,35 +200,38 @@ function ScrollingTabScenesInner(props, ref) {
     }).start();
   }, [activeAutoHeight, autoHeight, heightAnim]);
 
-  // Realign pages after layout width changes only.
-  useEffect(() => {
-    if (animation === 'slide' || swipeEnabled) {
-      scrollPagerTo(selectedIndex, false);
+  // A resize must land directly at the selected page after the native
+  // viewport and the newly sized pages agree.
+  useLayoutEffect(() => {
+    if (!showPager) {
+      lastPagerPosition.current = null;
+      dragWidth.current = null;
+      viewportWidth.current = 0;
+      setPageWidth(0);
+      setContentWidth(0);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageWidth]);
-
-  // Sync when parent updates `selected` from outside.
-  useEffect(() => {
-    if (skipExternalSync.current) {
-      skipExternalSync.current = false;
-      lastEmittedKey.current = selectedKey;
+    if (!pagerReady) {
       return;
     }
 
-    lastEmittedKey.current = selectedKey;
-    playFadeScale();
-    if (animation === 'slide' || swipeEnabled) {
-      scrollPagerTo(selectedIndex, true);
+    const previous = lastPagerPosition.current;
+    const sameGeometry = previous?.pageWidth === pageWidth &&
+      previous.contentWidth === contentWidth;
+    if (!sameGeometry || previous.index !== selectedIndex) {
+      if (sameGeometry) {
+        dragWidth.current = null;
+      }
+      scrollPagerTo(selectedIndex, sameGeometry);
     }
-  }, [
-    animation,
-    playFadeScale,
-    scrollPagerTo,
-    selectedIndex,
-    selectedKey,
-    swipeEnabled,
-  ]);
+  }, [contentWidth, pageWidth, pagerReady, scrollPagerTo, selectedIndex, showPager]);
+
+  useEffect(() => {
+    lastEmittedKey.current = selectedKey;
+    if (localSelectionKey.current !== selectedKey) {
+      playFadeScale();
+    }
+    localSelectionKey.current = null;
+  }, [playFadeScale, selectedKey]);
 
   useImperativeHandle(
     ref,
@@ -251,24 +256,46 @@ function ScrollingTabScenesInner(props, ref) {
     [goToIndex, items, menuOnPress],
   );
 
-  const handleMomentumEnd = useCallback(
-    event => {
-      const x = event.nativeEvent.contentOffset.x;
-      const index = Math.max(
-        0,
-        Math.min(items.length - 1, Math.round(x / pageWidth)),
-      );
-      const item = items[index];
-      if (!item) {
-        return;
-      }
-      if (emitChange(item, index)) {
-        skipExternalSync.current = true;
-      }
-      playFadeScale();
-    },
-    [emitChange, items, pageWidth, playFadeScale],
-  );
+  const handlePagerLayout = useCallback(event => {
+    const {width} = event.nativeEvent.layout;
+    viewportWidth.current = width;
+    setPageWidth(width);
+  }, []);
+
+  const handlePagerContentSize = useCallback(width => {
+    setContentWidth(width);
+  }, []);
+
+  const handleDragStart = useCallback(() => {
+    dragWidth.current = pagerReady ? pageWidth : null;
+  }, [pageWidth, pagerReady]);
+
+  const handleMomentumEnd = useCallback(event => {
+    const startedAtWidth = dragWidth.current;
+    dragWidth.current = null;
+    if (startedAtWidth == null || !pagerReady) {
+      return;
+    }
+
+    const {contentOffset, layoutMeasurement} = event.nativeEvent;
+    if (startedAtWidth !== pageWidth || viewportWidth.current !== pageWidth ||
+        Math.abs(layoutMeasurement.width - pageWidth) > 1) {
+      scrollPagerTo(selectedIndex, false);
+      return;
+    }
+
+    const offset = mirrorOffset ? maxOffset - contentOffset.x : contentOffset.x;
+    const index = Math.max(0, Math.min(items.length - 1, Math.round(offset / pageWidth)));
+    const item = items[index];
+    lastPagerPosition.current = {index, pageWidth, contentWidth};
+    if (emitChange(item, index)) {
+      localSelectionKey.current = toKey(item.id);
+    }
+    playFadeScale();
+  }, [
+    contentWidth, emitChange, items, maxOffset, mirrorOffset, pageWidth,
+    pagerReady, playFadeScale, scrollPagerTo, selectedIndex,
+  ]);
 
   const sceneNode = useCallback(
     (item, index) => {
@@ -300,8 +327,6 @@ function ScrollingTabScenesInner(props, ref) {
     };
   }, [animation, fade, scale]);
 
-  const showPager = animation === 'slide' || swipeEnabled;
-
   const sceneBoxStyle = [
     styles.sceneBox,
     fixedHeight != null ? {height: fixedHeight} : null,
@@ -312,13 +337,7 @@ function ScrollingTabScenesInner(props, ref) {
   return (
     <View
       style={[styles.root, style]}
-      testID={testID}
-      onLayout={event => {
-        const next = event.nativeEvent.layout.width;
-        if (next > 0 && Math.abs(next - containerWidth) > 1) {
-          setContainerWidth(next);
-        }
-      }}>
+      testID={testID}>
       <ScrollingButtonMenu
         {...menuProps}
         items={items}
@@ -343,13 +362,14 @@ function ScrollingTabScenesInner(props, ref) {
               [{nativeEvent: {contentOffset: {x: scrollX}}}],
               {useNativeDriver: true},
             )}
+            onLayout={handlePagerLayout}
+            onContentSizeChange={handlePagerContentSize}
+            onScrollBeginDrag={handleDragStart}
             onMomentumScrollEnd={handleMomentumEnd}>
             {items.map((item, index) => {
-              const inputRange = [
-                (index - 1) * pageWidth,
-                index * pageWidth,
-                (index + 1) * pageWidth,
-              ];
+              const offset = mirrorOffset ? maxOffset - index * pageWidth : index * pageWidth;
+              const step = pageWidth || 1;
+              const inputRange = [offset - step, offset, offset + step];
               const pageOpacity = scrollX.interpolate({
                 inputRange,
                 outputRange: [0.45, 1, 0.45],
